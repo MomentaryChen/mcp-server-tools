@@ -1,11 +1,14 @@
 import { z } from "zod";
 import mysql from "mysql2/promise";
 import { createSshForwardTunnel, getSshConfigFromEnv, useSshTunnel } from "../lib/ssh-tunnel.js";
-import { closeTunnel, jsonResult, lazy, parseBooleanFlag, positiveInt } from "../lib/common.js";
+import { capJson, closeTunnel, errorResult, jsonResult, lazy, parseBooleanFlag, positiveInt, writeTimeoutMessage } from "../lib/common.js";
 import { requireEntries, sqlRecordSchema, toSafeIdentifier } from "../lib/sql.js";
 
 const READ_ONLY_PREFIX = /^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b/i;
-const MAX_BATCH_INSERT = 1000;
+const DEFAULT_MAX_ROWS = 500;
+const DEFAULT_MAX_ROWS_LIMIT = 5000;
+const DEFAULT_MAX_RESPONSE_CHARS = 100000;
+const DEFAULT_MAX_WRITE_ROWS = 1000;
 
 export function buildWhereClause(where) {
   const clauses = [];
@@ -36,14 +39,16 @@ export function assertReadOnlyQuery(sql) {
   }
 }
 
-// Run a query on a pooled connection and stop reading once maxRows + 1 rows have arrived,
-// instead of buffering the whole result set like pool.query() does. Resolves to
-// { fields, rows, truncated } for a result set, or { okPacket } for a non-result-set reply.
+// Run a statement on a pooled connection and stop reading once maxRows + 1 rows have arrived or
+// the rows' JSON would pass maxChars, instead of buffering the whole result set like pool.query()
+// does. Resolves to { fields, rows, truncated } for a result set, or { okPacket } for a
+// non-result-set reply (INSERT / UPDATE / DELETE).
 // mysql2 cannot cancel a running query, so a truncated read destroys the connection (the
 // pool replaces it); otherwise the connection is released back to the pool.
-// A query still running after timeoutMs is rejected; its connection is destroyed and the
-// statement is stopped on the server with KILL QUERY (closing the socket alone leaves it running).
-function queryLimited(corePool, sql, maxRows, timeoutMs) {
+// A statement still running after timeoutMs is rejected with timeoutMessage; its connection is
+// destroyed and the statement is stopped on the server with KILL QUERY (closing the socket alone
+// leaves it running).
+function runQuery(corePool, { sql, values, maxRows = Infinity, maxChars = Infinity, timeoutMs, timeoutMessage }) {
   return new Promise((resolve, reject) => {
     corePool.getConnection((connErr, conn) => {
       if (connErr) {
@@ -55,6 +60,7 @@ function queryLimited(corePool, sql, maxRows, timeoutMs) {
       let fields;
       let okPacket;
       const rows = [];
+      let chars = 2; // "[]"
 
       const onConnError = (err) => finish(reject, err, true);
       const finish = (settle, value, destroy = false) => {
@@ -76,7 +82,7 @@ function queryLimited(corePool, sql, maxRows, timeoutMs) {
 
       let query;
       try {
-        query = conn.query({ sql, rowsAsArray: true, timeout: timeoutMs });
+        query = conn.query({ sql, rowsAsArray: true, timeout: timeoutMs }, values);
       } catch (err) {
         finish(reject, err);
         return;
@@ -89,6 +95,11 @@ function queryLimited(corePool, sql, maxRows, timeoutMs) {
         if (settled) return;
         if (!fields) {
           okPacket = row; // Not a result set (e.g. OK packet).
+          return;
+        }
+        chars += JSON.stringify(row).length + (rows.length > 0 ? 1 : 0);
+        if (chars > maxChars) {
+          finish(resolve, { fields, rows, truncated: true, truncatedBySize: true }, true);
           return;
         }
         rows.push(row);
@@ -105,7 +116,7 @@ function queryLimited(corePool, sql, maxRows, timeoutMs) {
           return;
         }
         const threadId = conn.threadId;
-        finish(reject, new Error(`Query timed out after ${timeoutMs} ms (MYSQL_QUERY_TIMEOUT_MS); add a LIMIT or narrow the WHERE`), true);
+        finish(reject, new Error(timeoutMessage), true);
         if (threadId != null) {
           corePool.query(`KILL QUERY ${Number(threadId)}`, (killErr) => {
             if (killErr) console.error(`❌ KILL QUERY ${threadId} failed: ${killErr.message}`);
@@ -126,7 +137,10 @@ export default function create({ env }) {
     MYSQL_USER,
     MYSQL_PASSWORD,
     MYSQL_DATABASE,
-    MYSQL_MAX_ROWS = "500",
+    MYSQL_MAX_ROWS,
+    MYSQL_MAX_ROWS_LIMIT,
+    MYSQL_MAX_RESPONSE_CHARS,
+    MYSQL_MAX_WRITE_ROWS,
     MYSQL_QUERY_TIMEOUT_MS = "60000",
     MYSQL_QUERY_OPERATION = "true",
     MYSQL_INSERT_OPERATION = "true",
@@ -141,8 +155,42 @@ export default function create({ env }) {
     delete: parseBooleanFlag(MYSQL_DELETE_OPERATION, true)
   };
 
-  const defaultMaxRows = parseInt(MYSQL_MAX_ROWS, 10);
+  const maxRowsLimit = positiveInt(MYSQL_MAX_ROWS_LIMIT, DEFAULT_MAX_ROWS_LIMIT);
+  const defaultMaxRows = Math.min(positiveInt(MYSQL_MAX_ROWS, DEFAULT_MAX_ROWS), maxRowsLimit);
+  const maxResponseChars = positiveInt(MYSQL_MAX_RESPONSE_CHARS, DEFAULT_MAX_RESPONSE_CHARS);
+  // Upper bound on rows one insert / update / delete call may touch (batch insert size included).
+  const maxWriteRows = positiveInt(MYSQL_MAX_WRITE_ROWS, DEFAULT_MAX_WRITE_ROWS);
+  // Every statement, reads and writes, is stopped with KILL QUERY after this long. A single
+  // statement is atomic (InnoDB rolls a killed one back), but the kill can race the commit, so a
+  // timed-out write is reported as "outcome unknown".
   const queryTimeoutMs = positiveInt(MYSQL_QUERY_TIMEOUT_MS, 60000);
+
+  const corePool = async () => (await getDb()).pool.pool;
+  const write = async (sql, values) =>
+    (
+      await runQuery(await corePool(), {
+        sql,
+        values,
+        timeoutMs: queryTimeoutMs,
+        timeoutMessage: writeTimeoutMessage("MySQL 寫入", queryTimeoutMs)
+      })
+    ).okPacket;
+
+  // Number of rows matching WHERE, refused when over maxWriteRows (so update_mysql never
+  // rewrites a whole table by mistake).
+  async function assertWriteRows(safeTable, whereClause, params) {
+    const { rows } = await runQuery(await corePool(), {
+      sql: `SELECT COUNT(*) FROM ${safeTable} WHERE ${whereClause}`,
+      values: params,
+      timeoutMs: queryTimeoutMs,
+      timeoutMessage: `計算符合筆數逾時（${queryTimeoutMs} ms），未執行寫入：請縮小 WHERE 條件`
+    });
+    const count = Number(rows[0]?.[0] ?? 0);
+    if (count > maxWriteRows) {
+      throw new Error(`符合條件的資料有 ${count} 筆，超過單次寫入上限 ${maxWriteRows}（MYSQL_MAX_WRITE_ROWS），未執行：請縮小 WHERE 條件`);
+    }
+    return count;
+  }
 
   // Drop a pool whose SSH tunnel died; the next tool call builds a new tunnel and pool.
   function discard(ctx) {
@@ -190,8 +238,6 @@ export default function create({ env }) {
     return ctx;
   });
 
-  const db = async () => (await getDb()).pool;
-
   // Batch insert as one multi-row INSERT, so the batch is all-or-nothing. Every row must have
   // the same columns as the first. Uses query() with "VALUES ?" (client-side escaping) instead
   // of execute(), which caps a prepared statement at 65535 placeholders.
@@ -206,7 +252,7 @@ export default function create({ env }) {
     });
 
     const sql = `INSERT INTO ${toSafeIdentifier(table)} (${columns.map(toSafeIdentifier).join(", ")}) VALUES ?`;
-    const [result] = await (await db()).query(sql, [values]);
+    const result = await write(sql, [values]);
 
     return {
       message: "batch insert success",
@@ -234,26 +280,45 @@ export default function create({ env }) {
       if (operationAccess.query) {
         server.tool(
           "query_mysql",
-          "Run a read-only SQL statement (SELECT / SHOW / DESCRIBE / EXPLAIN). Returns { columns, rows, rowCount, truncated }: each row is an array in column order. Reading stops after maxRows rows; rowCount is the number of rows returned and truncated: true means more rows exist. A query running longer than the configured timeout is cancelled.",
+          "Run a read-only SQL statement (SELECT / SHOW / DESCRIBE / EXPLAIN). Returns { columns, rows, rowCount, truncated }: each row is an array in column order. " +
+            `Reading stops after maxRows rows or once the rows pass ${maxResponseChars} chars of JSON (truncatedBySize: true); rowCount is the number of rows returned and truncated: true means more rows exist. ` +
+            `A query running longer than ${queryTimeoutMs} ms is cancelled.`,
           {
             sql: z.string(),
-            maxRows: z.number().int().positive().optional().describe(`Rows to return (default ${defaultMaxRows}); use LIMIT in the SQL to avoid fetching more`)
+            maxRows: z
+              .number()
+              .int()
+              .positive()
+              .max(maxRowsLimit)
+              .optional()
+              .describe(`Rows to return (default ${defaultMaxRows}, max ${maxRowsLimit}); use LIMIT in the SQL to avoid fetching more`)
           },
           async ({ sql, maxRows = defaultMaxRows }) => {
             assertReadOnlyQuery(sql);
             // Arrays + one column list instead of one object per row: column names are
             // not repeated on every row (roughly half the size for wide results).
-            // Streams rows and stops after maxRows + 1, so a huge result is never buffered.
-            const result = await queryLimited((await db()).pool, sql, maxRows, queryTimeoutMs);
+            // Streams rows and stops after maxRows + 1 or the size limit, so a huge result is never buffered.
+            const result = await runQuery(await corePool(), {
+              sql,
+              maxRows,
+              maxChars: maxResponseChars,
+              timeoutMs: queryTimeoutMs,
+              timeoutMessage: `Query timed out after ${queryTimeoutMs} ms (MYSQL_QUERY_TIMEOUT_MS); add a LIMIT or narrow the WHERE`
+            });
             if (!result.fields) {
-              return jsonResult(result.okPacket); // Not a result set (e.g. EXPLAIN variants returning OK packets).
+              return jsonResult(capJson(result.okPacket, maxResponseChars)); // Not a result set (e.g. EXPLAIN variants returning OK packets).
             }
-            return jsonResult({
+            const out = {
               columns: result.fields.map((f) => f.name),
               rows: result.rows,
               rowCount: result.rows.length,
               truncated: result.truncated
-            });
+            };
+            if (result.truncatedBySize) {
+              out.truncatedBySize = true;
+              out.hint = "Result exceeded the size limit: select fewer columns or add a smaller LIMIT.";
+            }
+            return jsonResult(out);
           }
         );
       }
@@ -261,10 +326,10 @@ export default function create({ env }) {
       if (operationAccess.insert) {
         server.tool(
           "insert_mysql",
-          `Insert one row (data: object) or a batch of up to ${MAX_BATCH_INSERT} rows (data: array of objects with the same columns) in one INSERT statement.`,
+          `Insert one row (data: object) or a batch of up to ${maxWriteRows} rows (data: array of objects with the same columns) in one INSERT statement.`,
           {
             table: z.string(),
-            data: z.union([sqlRecordSchema, z.array(sqlRecordSchema).min(1).max(MAX_BATCH_INSERT)])
+            data: z.union([sqlRecordSchema, z.array(sqlRecordSchema).min(1).max(maxWriteRows)])
           },
           async ({ table, data }) => {
             if (Array.isArray(data)) {
@@ -276,7 +341,7 @@ export default function create({ env }) {
             const placeholders = entries.map(() => "?").join(", ");
 
             const sql = `INSERT INTO ${toSafeIdentifier(table)} (${columns}) VALUES (${placeholders})`;
-            const [result] = await (await db()).execute(sql, entries.map(([, value]) => value));
+            const result = await write(sql, entries.map(([, value]) => value));
 
             return jsonResult({
               message: "insert success",
@@ -290,7 +355,8 @@ export default function create({ env }) {
       if (operationAccess.update) {
         server.tool(
           "update_mysql",
-          "Run UPDATE table SET data WHERE where (all where columns ANDed with =, null means IS NULL; where must be non-empty). Returns affectedRows and changedRows.",
+          "Run UPDATE table SET data WHERE where (all where columns ANDed with =, null means IS NULL; where must be non-empty). " +
+            `Refused when more than ${maxWriteRows} rows match. Returns affectedRows and changedRows.`,
           {
             table: z.string(),
             data: sqlRecordSchema,
@@ -302,8 +368,15 @@ export default function create({ env }) {
             const setClause = dataEntries.map(([column]) => `${toSafeIdentifier(column)} = ?`).join(", ");
             const { clause: whereClause, params: whereParams } = buildWhereClause(where);
 
-            const sql = `UPDATE ${toSafeIdentifier(table)} SET ${setClause} WHERE ${whereClause}`;
-            const [result] = await (await db()).execute(sql, [...dataEntries.map(([, value]) => value), ...whereParams]);
+            const safeTable = toSafeIdentifier(table);
+            try {
+              await assertWriteRows(safeTable, whereClause, whereParams);
+            } catch (err) {
+              return errorResult(err.message);
+            }
+            // LIMIT keeps the bound even if rows were added between the count and the update.
+            const sql = `UPDATE ${safeTable} SET ${setClause} WHERE ${whereClause} LIMIT ${maxWriteRows}`;
+            const result = await write(sql, [...dataEntries.map(([, value]) => value), ...whereParams]);
 
             return jsonResult({
               message: "update success",
@@ -317,18 +390,18 @@ export default function create({ env }) {
       if (operationAccess.delete) {
         server.tool(
           "delete_mysql",
-          "Run DELETE FROM table WHERE where LIMIT limit (where columns ANDed with =, null means IS NULL; where must be non-empty; limit defaults to 1 row).",
+          `Run DELETE FROM table WHERE where LIMIT limit (where columns ANDed with =, null means IS NULL; where must be non-empty; limit defaults to 1 row, max ${maxWriteRows}).`,
           {
             table: z.string(),
             where: sqlRecordSchema,
-            limit: z.number().int().positive().optional()
+            limit: z.number().int().positive().max(maxWriteRows).optional()
           },
           async ({ table, where, limit }) => {
             const safeTable = toSafeIdentifier(table);
             const { clause: whereClause, params } = buildWhereClause(where);
             const safeLimit = limit ?? 1;
             const sql = `DELETE FROM ${safeTable} WHERE ${whereClause} LIMIT ${safeLimit}`;
-            const [result] = await (await db()).execute(sql, params);
+            const result = await write(sql, params);
 
             return jsonResult({
               message: "delete success",

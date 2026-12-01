@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { BSON, MongoClient } from "mongodb";
 import { createSshForwardTunnel, getSshConfigFromEnv, useSshTunnel } from "../lib/ssh-tunnel.js";
-import { closeTunnel, errorResult, jsonResult, lazy, parseBooleanFlag, positiveInt, textResult } from "../lib/common.js";
+import { capJson, closeTunnel, errorResult, jsonResult, lazy, parseBooleanFlag, positiveInt, textResult } from "../lib/common.js";
 
 const DEFAULT_QUERY_LIMIT = 50;
 const MAX_QUERY_LIMIT = 500;
-const MAX_BATCH_INSERT = 1000;
+const DEFAULT_MAX_WRITE_DOCS = 1000;
 const DEFAULT_MAX_RESPONSE_CHARS = 100000;
 const DEFAULT_TIMEOUT_MS = 60000;
 
@@ -110,6 +110,7 @@ export default function create({ env }) {
     MONGO_AUTH_MECHANISM,
     MONGO_MAX_RESPONSE_CHARS,
     MONGO_TIMEOUT_MS,
+    MONGO_MAX_WRITE_DOCS,
     MONGO_QUERY_OPERATION = "true",
     MONGO_INSERT_OPERATION = "true",
     MONGO_UPDATE_OPERATION = "true",
@@ -129,6 +130,17 @@ export default function create({ env }) {
   // Server-side limit (maxTimeMS) for reads (find / listCollections). Writes are not limited:
   // aborting a multi-document update / delete midway would leave it partly applied.
   const maxTimeMS = positiveInt(MONGO_TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
+  // Writes are bounded by size instead: a batch insert takes at most this many documents, and an
+  // update / delete is refused (before it runs) when its filter matches more than this many.
+  const maxWriteDocs = positiveInt(MONGO_MAX_WRITE_DOCS, DEFAULT_MAX_WRITE_DOCS);
+
+  // countDocuments stops at maxWriteDocs + 1, so a filter matching millions is still cheap to check.
+  async function assertWriteDocs(coll, filter) {
+    const count = await coll.countDocuments(filter, { limit: maxWriteDocs + 1, maxTimeMS });
+    if (count > maxWriteDocs) {
+      throw new Error(`filter 符合超過 ${maxWriteDocs} 筆（MONGO_MAX_WRITE_DOCS），未執行：請縮小 filter`);
+    }
+  }
 
   function buildMongoClient(host, port) {
     const options = {};
@@ -243,11 +255,11 @@ export default function create({ env }) {
       if (operationAccess.insert) {
         server.tool(
           "mongo_insert",
-          `Insert one document (document) or a batch of up to ${MAX_BATCH_INSERT} (documents, ordered: stops at the first error). Pass exactly one of the two. ${EJSON_HINT}`,
+          `Insert one document (document) or a batch of up to ${maxWriteDocs} (documents, ordered: stops at the first error). Pass exactly one of the two. ${EJSON_HINT}`,
           {
             collection: z.string(),
             document: z.record(z.string(), z.any()).optional(),
-            documents: z.array(z.record(z.string(), z.any())).min(1).max(MAX_BATCH_INSERT).optional(),
+            documents: z.array(z.record(z.string(), z.any())).min(1).max(maxWriteDocs).optional(),
             database: z.string().optional()
           },
           async ({ collection, document, documents, database }) => {
@@ -274,7 +286,7 @@ export default function create({ env }) {
           "mongo_update",
           "updateMany. update: a plain field document is wrapped in $set; an operator document " +
             "({ $set, $unset, $inc, ... }) or an aggregation pipeline array (e.g. [{ $set: { t: { $toDate: \"$t\" } } }]) " +
-            `is used as-is. ${EJSON_HINT}`,
+            `is used as-is. Refused when the filter matches more than ${maxWriteDocs} documents. ${EJSON_HINT}`,
           {
             collection: z.string(),
             filter: z.record(z.string(), z.any()),
@@ -287,7 +299,10 @@ export default function create({ env }) {
             }
             try {
               const spec = toUpdateSpec(fromEjson(update));
-              const result = await (await dbFor(database)).collection(collection).updateMany(fromEjson(filter), spec);
+              const coll = (await dbFor(database)).collection(collection);
+              const parsedFilter = fromEjson(filter);
+              await assertWriteDocs(coll, parsedFilter);
+              const result = await coll.updateMany(parsedFilter, spec);
               return textResult(`更新成功, matched: ${result.matchedCount}, modified: ${result.modifiedCount}`);
             } catch (err) {
               return errorResult(`更新失敗: ${err.message}`);
@@ -299,7 +314,7 @@ export default function create({ env }) {
       if (operationAccess.delete) {
         server.tool(
           "mongo_delete",
-          `deleteMany. ${EJSON_HINT}`,
+          `deleteMany. Refused when the filter matches more than ${maxWriteDocs} documents. ${EJSON_HINT}`,
           {
             collection: z.string(),
             filter: z.record(z.string(), z.any()),
@@ -310,7 +325,10 @@ export default function create({ env }) {
               return errorResult("刪除失敗: filter 不可為空，避免誤刪整個 collection");
             }
             try {
-              const result = await (await dbFor(database)).collection(collection).deleteMany(fromEjson(filter));
+              const coll = (await dbFor(database)).collection(collection);
+              const parsedFilter = fromEjson(filter);
+              await assertWriteDocs(coll, parsedFilter);
+              const result = await coll.deleteMany(parsedFilter);
               return textResult(`刪除成功, deleted: ${result.deletedCount}`);
             } catch (err) {
               return errorResult(`刪除失敗: ${err.message}`);
@@ -327,7 +345,7 @@ export default function create({ env }) {
           async ({ database }) => {
             try {
               const collections = await (await dbFor(database)).listCollections({}, { nameOnly: true, maxTimeMS }).toArray();
-              return jsonResult(collections.map((col) => col.name));
+              return jsonResult(capJson(collections.map((col) => col.name), maxResponseChars));
             } catch (err) {
               return errorResult(`查詢失敗: ${err.message}`);
             }

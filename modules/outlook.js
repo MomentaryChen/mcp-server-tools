@@ -1,7 +1,7 @@
 import { z } from "zod";
 import path from "path";
 import { fileURLToPath } from "url";
-import { errorResult, jsonResult } from "../lib/common.js";
+import { capJson, errorResult, jsonResult, positiveInt } from "../lib/common.js";
 import { OutlookWorker } from "../lib/outlook-worker.js";
 
 const scriptPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "scripts", "outlook.ps1");
@@ -9,29 +9,34 @@ const scriptPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "..",
 export default function create({ env }) {
   const {
     OUTLOOK_POWERSHELL = "powershell.exe",
-    OUTLOOK_TIMEOUT_MS = "120000",
-    OUTLOOK_IDLE_MS = "600000",
-    OUTLOOK_MAX_BODY_CHARS = "20000"
+    OUTLOOK_TIMEOUT_MS,
+    OUTLOOK_IDLE_MS,
+    OUTLOOK_MAX_BODY_CHARS,
+    OUTLOOK_MAX_BODY_CHARS_LIMIT,
+    OUTLOOK_MAX_RESPONSE_CHARS
   } = env;
 
   if (process.platform !== "win32") {
     throw new Error("outlook 模組只支援 Windows（需要本機傳統版 Outlook 的 COM 介面）");
   }
 
-  const maxBodyChars = parseInt(OUTLOOK_MAX_BODY_CHARS, 10);
+  const maxBodyCharsLimit = positiveInt(OUTLOOK_MAX_BODY_CHARS_LIMIT, 100000);
+  const maxBodyChars = Math.min(positiveInt(OUTLOOK_MAX_BODY_CHARS, 20000), maxBodyCharsLimit);
+  // A folder tree or message list over this size keeps its leading entries; anything else is cut.
+  const maxResponseChars = positiveInt(OUTLOOK_MAX_RESPONSE_CHARS, 150000);
 
   // One persistent PowerShell worker per module instance (shared by all gateway sessions).
   const worker = new OutlookWorker({
     command: OUTLOOK_POWERSHELL,
     scriptPath,
-    timeoutMs: parseInt(OUTLOOK_TIMEOUT_MS, 10),
-    idleMs: parseInt(OUTLOOK_IDLE_MS, 10),
+    timeoutMs: positiveInt(OUTLOOK_TIMEOUT_MS, 120000),
+    idleMs: positiveInt(OUTLOOK_IDLE_MS, 600000),
     env
   });
 
   async function run(action, params) {
     try {
-      return jsonResult(await worker.request(action, params));
+      return jsonResult(capJson(await worker.request(action, params), maxResponseChars));
     } catch (err) {
       return errorResult(`Outlook 讀取失敗: ${err.message}`);
     }
@@ -103,7 +108,7 @@ export default function create({ env }) {
         "以 id（EntryID，來自 list / search 結果）讀取單封郵件完整內容：收件者、內文、附件清單",
         {
           id: z.string().describe("郵件 EntryID"),
-          maxBodyChars: z.number().int().min(100).optional().describe(`內文最多字元數（預設 ${maxBodyChars}）`)
+          maxBodyChars: z.number().int().min(100).max(maxBodyCharsLimit).optional().describe(`內文最多字元數（預設 ${maxBodyChars}，上限 ${maxBodyCharsLimit}）`)
         },
         async ({ id, maxBodyChars: limit }) => run("get_message", { id, maxBodyChars: limit ?? maxBodyChars })
       );

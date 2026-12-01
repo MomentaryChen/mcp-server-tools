@@ -1,16 +1,19 @@
 import { z } from "zod";
 import Redis from "ioredis";
 import { createSshForwardTunnel, getSshConfigFromEnv, useSshTunnel } from "../lib/ssh-tunnel.js";
-import { closeTunnel, errorResult, jsonResult, lazy, parseBooleanFlag, positiveInt, textResult } from "../lib/common.js";
+import { closeTunnel, errorResult, jsonResult, lazy, parseBooleanFlag, positiveInt, textResult, withTimeout, writeTimeoutMessage } from "../lib/common.js";
 
 const DEFAULT_LIMIT = 100;
-const MAX_LIMIT = 1000;
+const DEFAULT_MAX_ENTRIES = 1000;
 const SCAN_COUNT = 1000;
-// One redis_scan call runs at most this many SCAN round trips, so a sparse pattern over a large
-// keyspace returns a cursor to continue from instead of walking every key in one call.
+// One redis_scan / redis_get call runs at most this many SCAN / HSCAN / SSCAN round trips, so a
+// sparse pattern over a large keyspace returns a cursor to continue from instead of walking every key.
 const MAX_SCAN_ROUNDS = 50;
 const DEFAULT_MAX_RESPONSE_CHARS = 100000;
 const DEFAULT_TIMEOUT_MS = 15000;
+const DEFAULT_CALL_TIMEOUT_MS = 30000;
+const DEFAULT_MAX_COMMAND_ARGS = 1000;
+const DEFAULT_MAX_COMMAND_ARG_CHARS = 1000000;
 
 // Commands redis_command never runs. They change connection state shared by every session
 // (SELECT, AUTH, MULTI...), block the shared connection (MONITOR, SUBSCRIBE, WAIT), walk or wipe
@@ -68,6 +71,91 @@ export function fitEntries(entries, maxChars) {
   return { entries, truncated: false };
 }
 
+// Number of elements LRANGE / ZRANGE start stop selects in a collection of `length` elements.
+// Non-integer bounds count as 0: the server rejects them anyway.
+export function rangeCount(start, stop, length) {
+  let s = Number(start);
+  let e = Number(stop);
+  if (!Number.isInteger(s) || !Number.isInteger(e)) return 0;
+  if (s < 0) s = Math.max(0, s + length);
+  if (e < 0) e += length;
+  e = Math.min(e, length - 1);
+  return Math.max(0, e - s + 1);
+}
+
+// Reads whose reply grows with the data are refused before they run when the reply would hold more
+// than maxEntries elements (or a string longer than maxChars), so redis_command never pulls a whole
+// big key into memory. `size(command, key)` runs LLEN / HLEN / SCARD / ZCARD / STRLEN.
+// Returns null when the command may run, else the reason it may not.
+export async function checkReplySize(name, args, { maxEntries, maxChars, size }) {
+  const a = args.map(String);
+  const upper = a.map((v) => v.toUpperCase());
+  const key = a[0];
+  const option = (opt, n) => {
+    const i = upper.indexOf(opt, 1);
+    return i === -1 ? undefined : a.slice(i + 1, i + 1 + n);
+  };
+  const tooMany = (n) =>
+    n > maxEntries
+      ? `${name} 會回傳 ${n} 筆，超過上限 ${maxEntries}：請改用 redis_get（分批讀取）、*SCAN，或縮小範圍`
+      : null;
+  // BYSCORE / BYLEX ranges and streams have no size to check up front: they must carry a bound.
+  const needBound = (opt, value) => {
+    const n = Number(value);
+    return Number.isInteger(n) && n > 0 && n <= maxEntries
+      ? null
+      : `${name} 必須帶 ${opt}，且數量介於 1 到 ${maxEntries}`;
+  };
+
+  switch (name) {
+    case "get": {
+      const length = await size("strlen", key);
+      return length > maxChars ? `字串長度 ${length} 超過上限 ${maxChars}：請改用 redis_get 或 GETRANGE` : null;
+    }
+    case "hgetall":
+    case "hkeys":
+    case "hvals":
+      return tooMany(await size("hlen", key));
+    case "smembers":
+      return tooMany(await size("scard", key));
+    case "sunion":
+    case "sinter":
+    case "sdiff": {
+      const sizes = await Promise.all(a.map((k) => size("scard", k)));
+      const n = name === "sunion" ? sizes.reduce((x, y) => x + y, 0) : name === "sinter" ? Math.min(...sizes) : sizes[0];
+      return tooMany(n);
+    }
+    case "lrange":
+      return tooMany(rangeCount(a[1], a[2], await size("llen", key)));
+    case "zrange":
+      if (upper.includes("BYSCORE") || upper.includes("BYLEX")) return needBound("LIMIT offset count", option("LIMIT", 2)?.[1]);
+      return tooMany(rangeCount(a[1], a[2], await size("zcard", key)));
+    case "zrevrange":
+      return tooMany(rangeCount(a[1], a[2], await size("zcard", key)));
+    case "zrangebyscore":
+    case "zrevrangebyscore":
+    case "zrangebylex":
+    case "zrevrangebylex":
+      return needBound("LIMIT offset count", option("LIMIT", 2)?.[1]);
+    case "xrange":
+    case "xrevrange":
+      return needBound("COUNT", option("COUNT", 1)?.[0]);
+    case "hrandfield":
+    case "srandmember":
+    case "zrandmember":
+      return a[1] === undefined ? null : tooMany(Math.abs(Number(a[1])) || 0);
+    case "scan":
+    case "hscan":
+    case "sscan":
+    case "zscan": {
+      const count = option("COUNT", 1)?.[0];
+      return count === undefined ? null : needBound("COUNT", count);
+    }
+    default:
+      return null;
+  }
+}
+
 // ioredis replies for ZRANGE WITHSCORES / HSCAN are flat [a, b, a, b, ...] arrays.
 function pairs(flat) {
   const out = [];
@@ -83,7 +171,11 @@ export default function create({ env }) {
     REDIS_PASSWORD,
     REDIS_DB = "0",
     REDIS_TIMEOUT_MS,
+    REDIS_CALL_TIMEOUT_MS,
     REDIS_MAX_RESPONSE_CHARS,
+    REDIS_MAX_ENTRIES,
+    REDIS_MAX_COMMAND_ARGS,
+    REDIS_MAX_COMMAND_ARG_CHARS,
     REDIS_QUERY_OPERATION = "true",
     REDIS_WRITE_OPERATION = "true"
   } = env;
@@ -94,6 +186,15 @@ export default function create({ env }) {
   };
   const maxResponseChars = positiveInt(REDIS_MAX_RESPONSE_CHARS, DEFAULT_MAX_RESPONSE_CHARS);
   const timeoutMs = positiveInt(REDIS_TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
+  // Hard time limit of one tool call (connecting included): past it the call returns an error.
+  // Multi-round reads (redis_scan, redis_get on a hash / set) stop between rounds one command
+  // timeout earlier (softBudgetMs) and return what they have, so they normally finish in time.
+  const callTimeoutMs = positiveInt(REDIS_CALL_TIMEOUT_MS, DEFAULT_CALL_TIMEOUT_MS);
+  const softBudgetMs = callTimeoutMs - Math.min(timeoutMs, Math.floor(callTimeoutMs / 2));
+  const maxEntries = positiveInt(REDIS_MAX_ENTRIES, DEFAULT_MAX_ENTRIES);
+  const defaultLimit = Math.min(DEFAULT_LIMIT, maxEntries);
+  const maxCommandArgs = positiveInt(REDIS_MAX_COMMAND_ARGS, DEFAULT_MAX_COMMAND_ARGS);
+  const maxCommandArgChars = positiveInt(REDIS_MAX_COMMAND_ARG_CHARS, DEFAULT_MAX_COMMAND_ARG_CHARS);
   const db = parseInt(REDIS_DB, 10) || 0;
 
   // Drop a client whose connection or SSH tunnel died; the next tool call builds new ones.
@@ -171,7 +272,7 @@ export default function create({ env }) {
 
   // Bounded read of one key: never more than `limit` entries, and never more than
   // maxResponseChars of string value.
-  async function readKey(client, key, limit) {
+  async function readKey(client, key, limit, deadline) {
     const type = await client.type(key);
     if (type === "none") return { key, exists: false };
     const ttlMs = await client.pttl(key);
@@ -188,11 +289,14 @@ export default function create({ env }) {
         result.length = await client.hlen(key);
         const entries = [];
         let cursor = "0";
+        let rounds = 0;
         do {
           const [next, flat] = await client.hscan(key, cursor, "COUNT", Math.min(limit, SCAN_COUNT));
           entries.push(...pairs(flat));
           cursor = next;
-        } while (cursor !== "0" && entries.length < limit);
+          rounds++;
+        } while (cursor !== "0" && entries.length < limit && rounds < MAX_SCAN_ROUNDS && Date.now() < deadline);
+        if (cursor !== "0" && entries.length < limit) result.stoppedEarly = true;
         return withEntries(result, entries.slice(0, limit), (list) => Object.fromEntries(list));
       }
       case "list": {
@@ -203,11 +307,14 @@ export default function create({ env }) {
         result.length = await client.scard(key);
         const members = [];
         let cursor = "0";
+        let rounds = 0;
         do {
           const [next, batch] = await client.sscan(key, cursor, "COUNT", Math.min(limit, SCAN_COUNT));
           members.push(...batch);
           cursor = next;
-        } while (cursor !== "0" && members.length < limit);
+          rounds++;
+        } while (cursor !== "0" && members.length < limit && rounds < MAX_SCAN_ROUNDS && Date.now() < deadline);
+        if (cursor !== "0" && members.length < limit) result.stoppedEarly = true;
         return withEntries(result, members.slice(0, limit));
       }
       case "zset": {
@@ -251,6 +358,11 @@ export default function create({ env }) {
     });
   }
 
+  function limitedText(text) {
+    if (text.length <= maxResponseChars) return textResult(text);
+    return textResult(`${text.slice(0, maxResponseChars)}\r\n# truncated: ${text.length} chars, limit ${maxResponseChars}`);
+  }
+
   return {
     info: { name: "redis-tools", version: "1.0.0" },
     warmup: getClient,
@@ -264,21 +376,33 @@ export default function create({ env }) {
     },
 
     register(server) {
+      // Every handler catches its own errors; only the call time limit is added here. The command
+      // is not cancelled, so a write that runs out of time may still be applied.
+      const tool = (name, description, schema, handler) =>
+        server.tool(name, description, schema, (params) =>
+          withTimeout(
+            handler(params),
+            callTimeoutMs,
+            `Redis 呼叫逾時（REDIS_CALL_TIMEOUT_MS=${callTimeoutMs} ms）：若為寫入指令，結果未知，請先查詢確認再重試`
+          ).catch((err) => errorResult(err.message))
+        );
+
       // Tools turned off with REDIS_*_OPERATION=false are not registered at all.
       if (operationAccess.query) {
-        server.tool(
+        tool(
           "redis_scan",
           "List keys matching a glob pattern with SCAN (never KEYS). Returns { keys, cursor, done }; when done is false, " +
             "pass cursor back to continue. One call runs a bounded number of SCAN rounds, so a sparse pattern may return few " +
-            "keys with done: false. May return slightly more than limit.",
+            `keys with done: false. Stops after about ${softBudgetMs} ms (timedOut: true). May return slightly more than limit.`,
           {
             pattern: z.string().optional().describe('glob, e.g. "hse:*" (default "*")'),
             type: z.enum(["string", "hash", "list", "set", "zset", "stream"]).optional(),
             cursor: z.string().optional().describe("from a previous call; default 0"),
-            limit: z.number().int().min(1).max(MAX_LIMIT).optional().describe(`default ${DEFAULT_LIMIT}`)
+            limit: z.number().int().min(1).max(maxEntries).optional().describe(`default ${defaultLimit}, max ${maxEntries}`)
           },
-          async ({ pattern = "*", type, cursor = "0", limit = DEFAULT_LIMIT }) => {
+          async ({ pattern = "*", type, cursor = "0", limit = defaultLimit }) => {
             try {
+              const deadline = Date.now() + softBudgetMs;
               const { client } = await getClient();
               const keys = [];
               let chars = 0;
@@ -293,33 +417,39 @@ export default function create({ env }) {
                 for (const key of batch) chars += key.length + 3;
                 cursor = next;
                 rounds++;
-              } while (cursor !== "0" && keys.length < limit && chars < maxResponseChars && rounds < MAX_SCAN_ROUNDS);
-              return jsonResult({ keys, cursor, done: cursor === "0" });
+              } while (
+                cursor !== "0" && keys.length < limit && chars < maxResponseChars && rounds < MAX_SCAN_ROUNDS &&
+                Date.now() < deadline
+              );
+              const result = { keys, cursor, done: cursor === "0" };
+              if (!result.done && Date.now() >= deadline) result.timedOut = true;
+              return jsonResult(result);
             } catch (err) {
               return errorResult(`SCAN 失敗: ${err.message}`);
             }
           }
         );
 
-        server.tool(
+        tool(
           "redis_get",
           "Read one key whatever its type, with TTL. Collections (hash / list / set / zset / stream) return at most " +
-            "limit entries plus the total length; a long string is cut to the size limit. Streams return the newest entries.",
+            "limit entries plus the total length; a long string is cut to the size limit. Streams return the newest entries. " +
+            "A hash / set read that runs out of time or SCAN rounds returns fewer entries with stoppedEarly: true.",
           {
             key: z.string(),
-            limit: z.number().int().min(1).max(MAX_LIMIT).optional().describe(`max entries for collections, default ${DEFAULT_LIMIT}`)
+            limit: z.number().int().min(1).max(maxEntries).optional().describe(`max entries for collections, default ${defaultLimit}, max ${maxEntries}`)
           },
-          async ({ key, limit = DEFAULT_LIMIT }) => {
+          async ({ key, limit = defaultLimit }) => {
             try {
               const { client } = await getClient();
-              return jsonResult(await readKey(client, key, limit));
+              return jsonResult(await readKey(client, key, limit, Date.now() + softBudgetMs));
             } catch (err) {
               return errorResult(`讀取失敗: ${err.message}`);
             }
           }
         );
 
-        server.tool(
+        tool(
           "redis_info",
           "Server INFO (optionally one section: server, clients, memory, persistence, stats, replication, keyspace...) " +
             "plus the key count of the configured db.",
@@ -329,7 +459,7 @@ export default function create({ env }) {
               const { client } = await getClient();
               const info = section ? await client.info(section) : await client.info();
               const dbsize = await client.dbsize();
-              return textResult(`# dbsize (db ${db})\r\ndbsize:${dbsize}\r\n\r\n${info}`);
+              return limitedText(`# dbsize (db ${db})\r\ndbsize:${dbsize}\r\n\r\n${info}`);
             } catch (err) {
               return errorResult(`INFO 失敗: ${err.message}`);
             }
@@ -339,14 +469,18 @@ export default function create({ env }) {
 
       if (operationAccess.query || operationAccess.write) {
         const allowed = [operationAccess.query && "read", operationAccess.write && "write"].filter(Boolean).join(" and ");
-        server.tool(
+        tool(
           "redis_command",
           `Run one Redis command (${allowed} commands allowed), e.g. { command: "HGET", args: ["user:1", "name"] }. ` +
             "Admin, dangerous, blocking, pub/sub, scripting and transaction commands are refused, as are KEYS (use redis_scan), " +
-            "SELECT, CONFIG and FLUSH*. The whole reply is read before the size limit cuts it: for large keys use redis_get or a ranged command.",
+            "SELECT, CONFIG and FLUSH*. " +
+            `At most ${maxCommandArgs} args (${maxCommandArgChars} chars in all), so batch commands (MGET, MSET, DEL, HMGET...) ` +
+            "take at most that many keys. Reads that return a whole collection (HGETALL, SMEMBERS, LRANGE, ZRANGE, SUNION...) " +
+            `are refused when they would return more than ${maxEntries} entries; BYSCORE / BYLEX ranges need LIMIT and ` +
+            `XRANGE needs COUNT (at most ${maxEntries}). For large keys use redis_get.`,
           {
             command: z.string().min(1),
-            args: z.array(z.union([z.string(), z.number()])).optional()
+            args: z.array(z.union([z.string(), z.number()])).max(maxCommandArgs).optional()
           },
           async ({ command, args = [] }) => {
             try {
@@ -357,7 +491,29 @@ export default function create({ env }) {
               if (!operationAccess[access === "read" ? "query" : "write"]) {
                 return errorResult(`${name} 是${access === "read" ? "讀取" : "寫入"}指令，此 instance 未開放`);
               }
-              return limitedJson(await ctx.client.call(command, ...args.map(String)));
+              if (args.length > maxCommandArgs) {
+                return errorResult(`參數有 ${args.length} 個，超過上限 ${maxCommandArgs}（REDIS_MAX_COMMAND_ARGS），請分批執行`);
+              }
+              const strArgs = args.map(String);
+              const argChars = strArgs.reduce((sum, v) => sum + v.length, 0);
+              if (argChars > maxCommandArgChars) {
+                return errorResult(`參數共 ${argChars} 字元，超過上限 ${maxCommandArgChars}，請分批執行`);
+              }
+              const refused = await checkReplySize(name.split("|")[0], strArgs, {
+                maxEntries,
+                maxChars: maxResponseChars,
+                size: (cmd, key) => ctx.client.call(cmd, key)
+              });
+              if (refused) return errorResult(refused);
+              try {
+                return limitedJson(await ctx.client.call(command, ...strArgs));
+              } catch (err) {
+                // ioredis gave up waiting, but the command is still queued on the server and may run.
+                if (access === "write" && /timed out/i.test(err.message)) {
+                  return errorResult(writeTimeoutMessage(`Redis ${name} `, timeoutMs));
+                }
+                throw err;
+              }
             } catch (err) {
               return errorResult(`指令失敗: ${err.message}`);
             }

@@ -15,7 +15,7 @@ import { fileURLToPath } from "url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { loadEnvFile } from "./lib/common.js";
+import { guardServer, loadEnvFile } from "./lib/common.js";
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const configPath = path.resolve(rootDir, process.env.GATEWAY_CONFIG || "gateway.config.json");
@@ -119,6 +119,7 @@ async function loadInstance(name, spec) {
     }
     // Instance env: gateway process env, overridden by the instance's env file and inline env.
     const env = { ...process.env, ...loadEnvFile(envFile), ...(spec.env || {}) };
+    entry.env = env;
     entry.mod = create({ env, argv: spec.args || [] });
   } catch (err) {
     entry.error = err.message;
@@ -134,7 +135,7 @@ const sessions = new Map();
 
 async function createSession(instance, client) {
   const server = new McpServer(instance.mod.info);
-  instance.mod.register(server);
+  instance.mod.register(guardServer(server, instance.env));
 
   const session = { instance: instance.name, client, server, lastSeen: Date.now(), openStreams: 0 };
   session.transport = new StreamableHTTPServerTransport({

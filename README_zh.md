@@ -57,6 +57,25 @@ SSH tunnel 每 30 秒送 keepalive；tunnel 斷線（例如 NAT 閒置逾時）�
 
 工具結果為不縮排的 JSON。`query_mysql` 回傳 `{ columns, rows, rowCount, truncated }`（每列為陣列，最多 `maxRows` 筆，預設 `MYSQL_MAX_ROWS` = 500）。`query_mongo` 可帶 `projection`、`sort`、`limit`（預設 50，上限 500）；文件 JSON 超過 `MONGO_MAX_RESPONSE_CHARS`（預設 100000）時會停止讀取，改回傳 `{ documents, truncated: true, returnedCount, hint }`。`query_mysql` 讀到 `maxRows` 筆即停止，因此 `rowCount` 為實際回傳筆數。查詢有時間上限：`query_mysql` 超過 `MYSQL_QUERY_TIMEOUT_MS`（預設 60000）會被取消（`KILL QUERY`），Mongo 的 find / listCollections 使用 `maxTimeMS` = `MONGO_TIMEOUT_MS`（預設 60000）。`query_tdengine` 回傳相同格式（預設 `TDENGINE_MAX_ROWS` = 500；`rowCount` 為結果總筆數）。`kafka_get_messages` / `mqtt_get_messages` 的 `limit` 上限 500，超過 4000 字元的內容在存入緩衝區時就會截斷，避免大訊息佔滿記憶體（`valueTruncated` / `messageTruncated`，原始長度記在 `valueLength` / `messageLength`）；HTTP 回應 body 超過 `HTTP_MAX_RESPONSE_CHARS`（預設 100000）會截斷（`dataTruncated`）；`readFile` 最多讀 `maxBytes`（預設 200000，上限 `FILES_MAX_BYTES` = 2000000）bytes。設定 `FILES_ROOTS`（多個目錄在 Windows 以 `;` 分隔，其他系統以 `:`）可限制 `readFile` 只能讀這些目錄；未設定時可讀取任何本機檔案。
 
+### 限制
+
+每個工具都有時間與大小上限，皆可在 env 檔調整（見 `.env.example`）。
+
+| 模組 | 時間 | 大小 / 筆數 |
+|---|---|---|
+| 所有工具 | 保底 `TOOL_TIMEOUT_MS`（300000）：呼叫回傳錯誤，但操作不會被取消 | `TOOL_MAX_RESPONSE_CHARS`（3000000） |
+| MySQL | 每條 SQL（查詢與寫入）超過 `MYSQL_QUERY_TIMEOUT_MS`（60000）即 `KILL QUERY` | `maxRows` ≤ `MYSQL_MAX_ROWS_LIMIT`（5000）；回傳列截到 `MYSQL_MAX_RESPONSE_CHARS`（100000，`truncatedBySize`）；batch insert 筆數、`delete_mysql.limit`、`update_mysql` 可符合的筆數 ≤ `MYSQL_MAX_WRITE_ROWS`（1000） |
+| MongoDB | 讀取 `maxTimeMS` = `MONGO_TIMEOUT_MS`（60000） | `limit` ≤ 500；`MONGO_MAX_RESPONSE_CHARS`（100000）；batch insert 與 update / delete 可符合的筆數 ≤ `MONGO_MAX_WRITE_DOCS`（1000），寫入前先檢查 |
+| TDengine | 整個請求 `TDENGINE_TIMEOUT_MS`（120000） | `maxRows` ≤ `TDENGINE_MAX_ROWS_LIMIT`（5000）；回傳列截到 `TDENGINE_MAX_RESPONSE_CHARS`（100000）；回應超過 `TDENGINE_MAX_RESPONSE_BYTES`（20000000）即拒絕；update / delete 符合超過 `TDENGINE_MAX_WRITE_ROWS`（1000）筆即拒絕 |
+| Redis | 每次呼叫 `REDIS_CALL_TIMEOUT_MS`（30000），每個指令 `REDIS_TIMEOUT_MS`（15000） | 見 Redis 段落 |
+| Kafka | publish 等待確認 `KAFKA_SEND_TIMEOUT_MS`（30000） | publish ≤ `KAFKA_MAX_PUBLISH_CHARS`（1000000）；`kafka_get_messages` ≤ `KAFKA_MAX_RESPONSE_CHARS`（100000）；最多 `KAFKA_MAX_TOPICS`（100）個 topic；key / headers 緩存時即截斷 |
+| MQTT | 連線、publish / subscribe 等待確認 `MQTT_TIMEOUT_MS`（30000） | publish ≤ `MQTT_MAX_PUBLISH_CHARS`（1000000）；`mqtt_get_messages` ≤ `MQTT_MAX_RESPONSE_CHARS`（100000）；最多 `MQTT_MAX_TOPICS`（200）個訂閱，批次一次 ≤ `MQTT_MAX_BATCH_TOPICS`（100） |
+| HTTP | 整個請求 `HTTP_TIMEOUT_MS`（30000） | 下載 / 上傳 body ≤ `HTTP_MAX_CONTENT_BYTES`（10000000）；回傳 body 截到 `HTTP_MAX_RESPONSE_CHARS` |
+| Outlook | `OUTLOOK_TIMEOUT_MS`（120000） | `limit` ≤ 200；`maxBodyChars` ≤ `OUTLOOK_MAX_BODY_CHARS_LIMIT`（100000）；`OUTLOOK_MAX_RESPONSE_CHARS`（150000） |
+| 檔案 | 僅保底 | `FILES_MAX_BYTES`（2000000） |
+
+寫入逾時（MySQL、TDengine、Redis、Kafka / MQTT publish、HTTP POST / PUT / DELETE）會回報**結果未知**而不是失敗：可能已經生效，重試前請先查詢確認。Mongo 寫入以筆數限制、不以時間中斷，因此多筆 update / delete 不會只改一半。
+
 ## 工具清單
 
 ### `servers/hello.js`
@@ -89,7 +108,9 @@ SSH tunnel 每 30 秒送 keepalive；tunnel 斷線（例如 NAT 閒置逾時）�
 - `redis_info` — `INFO`（可指定 section）加上 `DBSIZE`
 - `redis_command` — 執行單一指令，例如 `{ command: "HGET", args: ["k", "f"] }`。依伺服器 `COMMAND INFO` 判斷指令類別：讀取指令需 `REDIS_QUERY_OPERATION`，寫入指令需 `REDIS_WRITE_OPERATION`。admin / dangerous / blocking / pub-sub / scripting / transaction 類指令，以及 `KEYS`、`SELECT`、`CONFIG`、`FLUSH*` 一律拒絕
 
-設定：`REDIS_HOST`、`REDIS_PORT`、`REDIS_USERNAME`、`REDIS_PASSWORD`、`REDIS_DB`、`REDIS_TIMEOUT_MS`、`REDIS_MAX_RESPONSE_CHARS`，以及 `REDIS_SSH_JUMPS`（未設定時使用 `SSH_JUMPS`）。詳見 `.env.example`。
+限制：每次呼叫（含建立連線）上限為 `REDIS_CALL_TIMEOUT_MS`（預設 30000），單一指令另有 `REDIS_TIMEOUT_MS`；`redis_scan` 與 `redis_get` 會在時間用完前於 SCAN 回合之間停止並回傳已取得的部分（`timedOut` / `stoppedEarly`）。`limit` 上限為 `REDIS_MAX_ENTRIES`（預設 1000）。`redis_command` 最多 `REDIS_MAX_COMMAND_ARGS` 個參數（預設 1000，總長 `REDIS_MAX_COMMAND_ARG_CHARS` 預設 1000000 字元），因此 `MGET` / `MSET` / `DEL` 等 batch 指令一次的 key 數有上限；回傳整個集合的讀取（`HGETALL`、`SMEMBERS`、`LRANGE`、`ZRANGE`、`SUNION`...）超過筆數上限、或字串超過 `REDIS_MAX_RESPONSE_CHARS` 時，執行前就會拒絕；`BYSCORE` / `BYLEX` 範圍必須帶 `LIMIT`，`XRANGE` 必須帶 `COUNT`。
+
+設定：`REDIS_HOST`、`REDIS_PORT`、`REDIS_USERNAME`、`REDIS_PASSWORD`、`REDIS_DB`、`REDIS_TIMEOUT_MS`、`REDIS_CALL_TIMEOUT_MS`、`REDIS_MAX_RESPONSE_CHARS`、`REDIS_MAX_ENTRIES`、`REDIS_MAX_COMMAND_ARGS`、`REDIS_MAX_COMMAND_ARG_CHARS`，以及 `REDIS_SSH_JUMPS`（未設定時使用 `SSH_JUMPS`）。詳見 `.env.example`。
 
 ### `servers/files.js`（`file-tools`）
 - `readFile`
