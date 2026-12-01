@@ -1,7 +1,13 @@
 import { z } from "zod";
 import { createSshForwardTunnel, getSshConfigFromEnv, useSshTunnel } from "../lib/ssh-tunnel.js";
-import { closeTunnel, errorResult, jsonResult, lazy, parseBooleanFlag, positiveInt } from "../lib/common.js";
+import { closeTunnel, errorResult, jsonResult, lazy, parseBooleanFlag, positiveInt, writeTimeoutMessage } from "../lib/common.js";
 import { requireEntries, sqlRecordSchema, toSafeIdentifier } from "../lib/sql.js";
+
+const DEFAULT_MAX_ROWS = 500;
+const DEFAULT_MAX_ROWS_LIMIT = 5000;
+const DEFAULT_MAX_RESPONSE_CHARS = 100000;
+const DEFAULT_MAX_RESPONSE_BYTES = 20000000;
+const DEFAULT_MAX_WRITE_ROWS = 1000;
 
 export function toSqlLiteral(value) {
   if (value === null) {
@@ -41,9 +47,10 @@ export function assertReadOnlyQuery(sql) {
 }
 
 // Compact a TDengine REST result ({ code, column_meta, data, rows }) to the query_mysql shape:
-// one column-name list plus row arrays, capped at maxRows. rowCount is the full row count.
-// Anything without a data array is returned unchanged.
-export function compactQueryResult(result, maxRows) {
+// one column-name list plus row arrays, capped at maxRows rows and maxChars of row JSON
+// (truncatedBySize: true). rowCount is the full row count. Anything without a data array is
+// returned unchanged.
+export function compactQueryResult(result, maxRows, maxChars = Infinity) {
   if (!result || !Array.isArray(result.data)) {
     return result;
   }
@@ -51,12 +58,42 @@ export function compactQueryResult(result, maxRows) {
     ? result.column_meta.map((meta) => (Array.isArray(meta) ? meta[0] : meta?.name))
     : result.head;
   const rowCount = typeof result.rows === "number" ? result.rows : result.data.length;
-  return {
-    columns,
-    rows: result.data.slice(0, maxRows),
-    rowCount,
-    truncated: result.data.length > maxRows
-  };
+  const rows = [];
+  let size = 2; // "[]"
+  for (const row of result.data.slice(0, maxRows)) {
+    size += JSON.stringify(row).length + (rows.length > 0 ? 1 : 0);
+    if (size > maxChars) {
+      return {
+        columns,
+        rows,
+        rowCount,
+        truncated: true,
+        truncatedBySize: true,
+        hint: "Result exceeded the size limit: select fewer columns or add a smaller LIMIT."
+      };
+    }
+    rows.push(row);
+  }
+  return { columns, rows, rowCount, truncated: result.data.length > maxRows };
+}
+
+// Read a fetch Response body as text, giving up once it passes maxBytes: TDengine REST sends the
+// whole result set in one reply, so an unbounded SELECT would otherwise be buffered in full.
+export async function readBodyLimited(response, maxBytes) {
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`TDengine 回應超過 ${maxBytes} bytes（TDENGINE_MAX_RESPONSE_BYTES），已停止讀取：請在 SQL 加上 LIMIT 或縮小時間範圍`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export function buildWhereClause(where) {
@@ -77,8 +114,12 @@ export default function create({ env }) {
     TDENGINE_PORT = "6041",
     TDENGINE_USER = "root",
     TDENGINE_PASSWORD = "taosdata",
-    TDENGINE_TIMEOUT_MS = "120000",
-    TDENGINE_MAX_ROWS = "500",
+    TDENGINE_TIMEOUT_MS,
+    TDENGINE_MAX_ROWS,
+    TDENGINE_MAX_ROWS_LIMIT,
+    TDENGINE_MAX_RESPONSE_CHARS,
+    TDENGINE_MAX_RESPONSE_BYTES,
+    TDENGINE_MAX_WRITE_ROWS,
     TDENGINE_QUERY_OPERATION = "true",
     TDENGINE_INSERT_OPERATION = "true",
     TDENGINE_UPDATE_OPERATION = "true",
@@ -92,8 +133,14 @@ export default function create({ env }) {
     delete: parseBooleanFlag(TDENGINE_DELETE_OPERATION, true)
   };
 
-  const timeoutMs = parseInt(TDENGINE_TIMEOUT_MS, 10);
-  const defaultMaxRows = positiveInt(TDENGINE_MAX_ROWS, 500);
+  // Whole request, body download included. Writes that time out are reported as "outcome unknown".
+  const timeoutMs = positiveInt(TDENGINE_TIMEOUT_MS, 120000);
+  const maxRowsLimit = positiveInt(TDENGINE_MAX_ROWS_LIMIT, DEFAULT_MAX_ROWS_LIMIT);
+  const defaultMaxRows = Math.min(positiveInt(TDENGINE_MAX_ROWS, DEFAULT_MAX_ROWS), maxRowsLimit);
+  const maxResponseChars = positiveInt(TDENGINE_MAX_RESPONSE_CHARS, DEFAULT_MAX_RESPONSE_CHARS);
+  const maxResponseBytes = positiveInt(TDENGINE_MAX_RESPONSE_BYTES, DEFAULT_MAX_RESPONSE_BYTES);
+  // update / delete are refused when more rows than this match.
+  const maxWriteRows = positiveInt(TDENGINE_MAX_WRITE_ROWS, DEFAULT_MAX_WRITE_ROWS);
   const headers = {
     Authorization: `Basic ${Buffer.from(`${TDENGINE_USER}:${TDENGINE_PASSWORD}`).toString("base64")}`,
     // TDengine REST API expects a raw SQL string with text/plain content type.
@@ -124,21 +171,36 @@ export default function create({ env }) {
     return { ...target, url: `http://${target.host}:${target.port}/rest/sql` };
   });
 
-  async function queryTDengine(sql) {
+  async function queryTDengine(sql, { write = false } = {}) {
     const { url } = await getEndpoint();
-    const response = await fetch(url, {
-      method: "POST",
-      headers,
-      body: sql,
-      signal: AbortSignal.timeout(timeoutMs)
-    });
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers,
+        body: sql,
+        signal: AbortSignal.timeout(timeoutMs)
+      });
 
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`TDengine query failed: ${response.status} ${response.statusText}\n${errorText}`);
+      const text = await readBodyLimited(response, maxResponseBytes);
+      if (!response.ok) {
+        throw new Error(`TDengine query failed: ${response.status} ${response.statusText}\n${text.slice(0, 2000)}`);
+      }
+      return JSON.parse(text);
+    } catch (err) {
+      if (err.name === "TimeoutError") {
+        throw new Error(write ? writeTimeoutMessage("TDengine 寫入", timeoutMs) : `TDengine 查詢逾時（${timeoutMs} ms）：請加上 LIMIT 或縮小時間範圍`);
+      }
+      throw err;
     }
+  }
 
-    return response.json();
+  // Refuse an update / delete whose WHERE matches more than maxWriteRows rows.
+  async function assertWriteRows(safeTable, whereClause) {
+    const result = await queryTDengine(`SELECT COUNT(*) FROM ${safeTable} WHERE ${whereClause}`);
+    const count = Number(result?.data?.[0]?.[0] ?? 0);
+    if (count > maxWriteRows) {
+      throw new Error(`符合條件的資料有 ${count} 筆，超過單次寫入上限 ${maxWriteRows}（TDENGINE_MAX_WRITE_ROWS），未執行：請縮小 WHERE 條件`);
+    }
   }
 
   // Wrap a handler: JSON result on success, isError text on failure.
@@ -164,14 +226,21 @@ export default function create({ env }) {
       if (operationAccess.query) {
         server.tool(
           "query_tdengine",
-          "Run a read-only SQL statement (SELECT / SHOW / DESCRIBE / EXPLAIN, single statement) through the TDengine REST API. Returns { columns, rows, rowCount, truncated }: each row is an array in column order, at most maxRows rows are returned and rowCount is the total row count of the result.",
+          "Run a read-only SQL statement (SELECT / SHOW / DESCRIBE / EXPLAIN, single statement) through the TDengine REST API. Returns { columns, rows, rowCount, truncated }: each row is an array in column order, at most maxRows rows are returned and rowCount is the total row count of the result. " +
+            `Rows are also cut at ${maxResponseChars} chars of JSON (truncatedBySize: true). TDengine sends the whole result at once: a reply over ${maxResponseBytes} bytes or a query over ${timeoutMs} ms fails, so always add LIMIT.`,
           {
             sql: z.string(),
-            maxRows: z.number().int().positive().optional().describe(`Rows to return (default ${defaultMaxRows}); use LIMIT in the SQL to avoid fetching more`)
+            maxRows: z
+              .number()
+              .int()
+              .positive()
+              .max(maxRowsLimit)
+              .optional()
+              .describe(`Rows to return (default ${defaultMaxRows}, max ${maxRowsLimit}); use LIMIT in the SQL to avoid fetching more`)
           },
           handle(async ({ sql, maxRows = defaultMaxRows }) => {
             assertReadOnlyQuery(sql);
-            return compactQueryResult(await queryTDengine(sql), maxRows);
+            return compactQueryResult(await queryTDengine(sql), maxRows, maxResponseChars);
           })
         );
       }
@@ -188,7 +257,7 @@ export default function create({ env }) {
             const entries = requireEntries(data, "data");
             const columns = entries.map(([column]) => toSafeIdentifier(column)).join(", ");
             const values = entries.map(([, value]) => toSqlLiteral(value)).join(", ");
-            return queryTDengine(`INSERT INTO ${toSafeIdentifier(table)} (${columns}) VALUES (${values})`);
+            return queryTDengine(`INSERT INTO ${toSafeIdentifier(table)} (${columns}) VALUES (${values})`, { write: true });
           })
         );
       }
@@ -196,7 +265,7 @@ export default function create({ env }) {
       if (operationAccess.update) {
         server.tool(
           "update_tdengine",
-          "Run UPDATE table SET data WHERE where (all where columns ANDed with =, null means IS NULL; where must be non-empty). Returns the raw TDengine REST response.",
+          `Run UPDATE table SET data WHERE where (all where columns ANDed with =, null means IS NULL; where must be non-empty). Refused when more than ${maxWriteRows} rows match. Returns the raw TDengine REST response.`,
           {
             table: z.string(),
             data: sqlRecordSchema,
@@ -206,7 +275,10 @@ export default function create({ env }) {
             const setClause = requireEntries(data, "data")
               .map(([column, value]) => `${toSafeIdentifier(column)} = ${toSqlLiteral(value)}`)
               .join(", ");
-            return queryTDengine(`UPDATE ${toSafeIdentifier(table)} SET ${setClause} WHERE ${buildWhereClause(where)}`);
+            const safeTable = toSafeIdentifier(table);
+            const whereClause = buildWhereClause(where);
+            await assertWriteRows(safeTable, whereClause);
+            return queryTDengine(`UPDATE ${safeTable} SET ${setClause} WHERE ${whereClause}`, { write: true });
           })
         );
       }
@@ -214,13 +286,16 @@ export default function create({ env }) {
       if (operationAccess.delete) {
         server.tool(
           "delete_tdengine",
-          "Delete every row matching where (all columns ANDed with =, null means IS NULL; where must be non-empty) from a TDengine table. Returns the raw TDengine REST response.",
+          `Delete every row matching where (all columns ANDed with =, null means IS NULL; where must be non-empty) from a TDengine table. Refused when more than ${maxWriteRows} rows match. Returns the raw TDengine REST response.`,
           {
             table: z.string(),
             where: sqlRecordSchema
           },
           handle(async ({ table, where }) => {
-            return queryTDengine(`DELETE FROM ${toSafeIdentifier(table)} WHERE ${buildWhereClause(where)}`);
+            const safeTable = toSafeIdentifier(table);
+            const whereClause = buildWhereClause(where);
+            await assertWriteRows(safeTable, whereClause);
+            return queryTDengine(`DELETE FROM ${safeTable} WHERE ${whereClause}`, { write: true });
           })
         );
       }

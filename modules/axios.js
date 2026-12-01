@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { DEFAULT_MAX_RESPONSE_CHARS, apiRequest, capResponseData } from "../lib/http.js";
+import { DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_RESPONSE_CHARS, DEFAULT_TIMEOUT_MS, apiRequest, capResponseData } from "../lib/http.js";
 import { jsonResult, positiveInt } from "../lib/common.js";
 
 // Accept a JSON string or object body; fall back to { data: <string> } when not JSON.
@@ -43,6 +43,12 @@ export default function create({ env = {} } = {}) {
   // Response bodies are cut at HTTP_MAX_RESPONSE_CHARS characters (flagged dataTruncated: true).
   const maxResponseChars = positiveInt(env.HTTP_MAX_RESPONSE_CHARS, DEFAULT_MAX_RESPONSE_CHARS);
   const asText = (result) => jsonResult(capResponseData(result, maxResponseChars));
+  // Whole-request deadline and body size cap (response downloaded and request sent).
+  const limits = {
+    timeoutMs: positiveInt(env.HTTP_TIMEOUT_MS, DEFAULT_TIMEOUT_MS),
+    maxContentBytes: positiveInt(env.HTTP_MAX_CONTENT_BYTES, DEFAULT_MAX_CONTENT_BYTES)
+  };
+  const request = (method, url, body, headers) => apiRequest(method, url, body, headers, limits);
 
   return {
     info: { name: "axios-tools", version: "1.0.0" },
@@ -56,7 +62,7 @@ export default function create({ env = {} } = {}) {
           url: z.string(),
           headers: headersSchema
         },
-        async ({ url, headers }) => asText(await apiRequest("get", url, null, parseHeaders(headers)))
+        async ({ url, headers }) => asText(await request("get", url, null, parseHeaders(headers)))
       );
 
       // POST
@@ -68,7 +74,7 @@ export default function create({ env = {} } = {}) {
           body: bodySchema,
           headers: headersSchema
         },
-        async ({ url, body, headers }) => asText(await apiRequest("post", url, parseBody(body), parseHeaders(headers)))
+        async ({ url, body, headers }) => asText(await request("post", url, parseBody(body), parseHeaders(headers)))
       );
 
       // PUT / UPDATE
@@ -80,7 +86,7 @@ export default function create({ env = {} } = {}) {
           body: bodySchema,
           headers: headersSchema
         },
-        async ({ url, body, headers }) => asText(await apiRequest("put", url, parseBody(body), parseHeaders(headers)))
+        async ({ url, body, headers }) => asText(await request("put", url, parseBody(body), parseHeaders(headers)))
       );
 
       // DELETE
@@ -91,7 +97,7 @@ export default function create({ env = {} } = {}) {
           url: z.string(),
           headers: headersSchema
         },
-        async ({ url, headers }) => asText(await apiRequest("delete", url, null, parseHeaders(headers)))
+        async ({ url, headers }) => asText(await request("delete", url, null, parseHeaders(headers)))
       );
     }
   };

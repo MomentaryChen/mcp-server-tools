@@ -1,13 +1,30 @@
 import { z } from "zod";
 import mqtt from "mqtt";
 import fs from "fs";
-import { RingBuffer, errorResult, jsonResult, lazy, parseBooleanFlag, textResult, truncateField } from "../lib/common.js";
+import {
+  RingBuffer,
+  errorResult,
+  fitNewest,
+  jsonResult,
+  lazy,
+  parseBooleanFlag,
+  positiveInt,
+  textResult,
+  truncateField,
+  withTimeout,
+  writeTimeoutMessage
+} from "../lib/common.js";
 
 const maxMessages = 10000;
 // mqtt_get_messages caps: messages per call, and characters per message payload. Payloads are
 // cut when buffered (not when read), so large messages can't pile up in memory.
 const MAX_GET_LIMIT = 500;
 const MAX_PAYLOAD_CHARS = 4000;
+const DEFAULT_MAX_RESPONSE_CHARS = 100000;
+const DEFAULT_MAX_PUBLISH_CHARS = 1000000;
+const DEFAULT_TIMEOUT_MS = 30000;
+const DEFAULT_MAX_TOPICS = 200;
+const DEFAULT_MAX_BATCH_TOPICS = 100;
 
 const splitTopics = (value) => value.split(",").map((t) => t.trim()).filter(Boolean);
 
@@ -143,6 +160,13 @@ export function compileTopicFilter(pattern) {
 // buffer are shared by every session connected to this instance.
 export default function create({ env = {}, argv = [] }) {
   const config = resolveConfig(parseArgs(argv), env);
+  const maxResponseChars = positiveInt(env.MQTT_MAX_RESPONSE_CHARS, DEFAULT_MAX_RESPONSE_CHARS);
+  const maxPublishChars = positiveInt(env.MQTT_MAX_PUBLISH_CHARS, DEFAULT_MAX_PUBLISH_CHARS);
+  // Waiting for the first connection, and for the broker to acknowledge a publish / subscribe /
+  // unsubscribe (QoS 1/2 acks never arrive while the broker is unreachable).
+  const timeoutMs = positiveInt(env.MQTT_TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
+  const maxTopics = positiveInt(env.MQTT_MAX_TOPICS, DEFAULT_MAX_TOPICS);
+  const maxBatchTopics = positiveInt(env.MQTT_MAX_BATCH_TOPICS, DEFAULT_MAX_BATCH_TOPICS);
   const messageStore = new RingBuffer(maxMessages);
   let isConnected = false;
 
@@ -208,18 +232,23 @@ export default function create({ env = {}, argv = [] }) {
   );
 
   const notConnected = () => errorResult("MQTT 用戶端未連線");
-  const fail = (prefix, err) => errorResult(`${prefix}: ${err.message}`);
+  const fail = (prefix, err) => errorResult(err.timedOut ? err.message : `${prefix}: ${err.message}`);
+  const connect = () => withTimeout(getClient(), timeoutMs, `MQTT 連線逾時（${timeoutMs} ms）`);
 
   // Connect on first use; returns null when the broker is unreachable.
   async function connectedClient() {
-    const client = await getClient();
+    const client = await connect();
     return isConnected ? client : null;
   }
 
   function subscribe(client, topic, qos) {
-    return new Promise((resolve, reject) => {
-      client.subscribe(topic, { qos }, (err) => (err ? reject(err) : resolve()));
-    });
+    return withTimeout(
+      new Promise((resolve, reject) => {
+        client.subscribe(topic, { qos }, (err) => (err ? reject(err) : resolve()));
+      }),
+      timeoutMs,
+      `訂閱 ${topic} 逾時（${timeoutMs} ms）：broker 未回應，訂閱可能稍後才生效`
+    );
   }
 
   return {
@@ -237,7 +266,7 @@ export default function create({ env = {}, argv = [] }) {
         {},
         async () => {
           // Trigger the first connection so status reflects reality, but don't fail on it.
-          await getClient().catch(() => {});
+          await connect().catch(() => {});
           return jsonResult({
             connected: isConnected,
             host: config.host,
@@ -251,7 +280,8 @@ export default function create({ env = {}, argv = [] }) {
 
       server.tool(
         "mqtt_get_messages",
-        `Return the newest buffered messages (oldest first), optionally filtered by a topic filter (+ / # wildcards allowed). Payloads longer than ${MAX_PAYLOAD_CHARS} chars are cut and flagged messageTruncated: true.`,
+        `Return the newest buffered messages (oldest first), optionally filtered by a topic filter (+ / # wildcards allowed). Payloads longer than ${MAX_PAYLOAD_CHARS} chars are cut and flagged messageTruncated: true. ` +
+          `When the messages pass ${maxResponseChars} chars of JSON, returns { messages, truncated: true, returnedCount } with the newest that fit.`,
         {
           limit: z.number().int().min(1).max(MAX_GET_LIMIT).optional().describe(`Messages to return (default 10, max ${MAX_GET_LIMIT})`),
           topic: z.string().optional()
@@ -259,16 +289,24 @@ export default function create({ env = {}, argv = [] }) {
         async ({ limit = 10, topic }) => {
           const matches = topic ? compileTopicFilter(topic) : null;
           const messages = messageStore.latest(limit, matches && ((msg) => matches(msg.topic)));
-          return jsonResult(messages);
+          const fitted = fitNewest(messages, maxResponseChars);
+          if (!fitted.truncated) return jsonResult(messages);
+          return jsonResult({
+            messages: fitted.entries,
+            truncated: true,
+            returnedCount: fitted.entries.length,
+            hint: "Messages exceeded the size limit: use a smaller limit or a narrower topic filter."
+          });
         }
       );
 
       server.tool(
         "mqtt_publish",
-        "Publish a string message to an MQTT topic (qos 0-2, default 0; retain default false).",
+        `Publish a string message (up to ${maxPublishChars} chars) to an MQTT topic (qos 0-2, default 0; retain default false). ` +
+          `A publish not acknowledged within ${timeoutMs} ms returns an error whose outcome is unknown.`,
         {
           topic: z.string(),
-          message: z.string(),
+          message: z.string().max(maxPublishChars),
           qos: z.number().min(0).max(2).optional(),
           retain: z.boolean().optional()
         },
@@ -276,8 +314,12 @@ export default function create({ env = {}, argv = [] }) {
           try {
             const client = await connectedClient();
             if (!client) return notConnected();
-            await new Promise((resolve, reject) =>
-              client.publish(topic, message, { qos, retain }, (err) => (err ? reject(err) : resolve()))
+            await withTimeout(
+              new Promise((resolve, reject) =>
+                client.publish(topic, message, { qos, retain }, (err) => (err ? reject(err) : resolve()))
+              ),
+              timeoutMs,
+              writeTimeoutMessage("MQTT 發佈", timeoutMs)
             );
             return { content: [{ type: "text", text: `訊息已發佈到主題: ${topic}` }] };
           } catch (err) {
@@ -288,7 +330,7 @@ export default function create({ env = {}, argv = [] }) {
 
       server.tool(
         "mqtt_subscribe",
-        "Subscribe to an MQTT topic filter (qos default 1); received messages are buffered for mqtt_get_messages.",
+        `Subscribe to an MQTT topic filter (qos default 1; at most ${maxTopics} subscriptions); received messages are buffered for mqtt_get_messages.`,
         {
           topic: z.string(),
           qos: z.number().min(0).max(2).optional()
@@ -299,6 +341,9 @@ export default function create({ env = {}, argv = [] }) {
             if (!client) return notConnected();
             if (config.topics.includes(topic)) {
               return { content: [{ type: "text", text: `主題 ${topic} 已經訂閱` }] };
+            }
+            if (config.topics.length >= maxTopics) {
+              return errorResult(`訂閱失敗: 已訂閱 ${config.topics.length} 個主題，達上限 ${maxTopics}（MQTT_MAX_TOPICS）`);
             }
             await subscribe(client, topic, qos);
             config.topics.push(topic);
@@ -323,7 +368,11 @@ export default function create({ env = {}, argv = [] }) {
             if (!config.topics.includes(topic)) {
               return { content: [{ type: "text", text: `主題 ${topic} 未訂閱，無需取消` }] };
             }
-            await new Promise((resolve, reject) => client.unsubscribe(topic, (err) => (err ? reject(err) : resolve())));
+            await withTimeout(
+              new Promise((resolve, reject) => client.unsubscribe(topic, (err) => (err ? reject(err) : resolve()))),
+              timeoutMs,
+              `取消訂閱 ${topic} 逾時（${timeoutMs} ms）：broker 未回應，結果未知`
+            );
             config.topics.splice(config.topics.indexOf(topic), 1);
             console.error(`✅ 已取消訂閱主題: ${topic}`);
             return { content: [{ type: "text", text: `已成功取消訂閱主題: ${topic}` }] };
@@ -344,9 +393,9 @@ export default function create({ env = {}, argv = [] }) {
 
       server.tool(
         "mqtt_subscribe_batch",
-        "Subscribe to several MQTT topic filters at once (qos default 1); returns per-topic success.",
+        `Subscribe to several MQTT topic filters at once (at most ${maxBatchTopics} per call, ${maxTopics} subscriptions in all; qos default 1); returns per-topic success.`,
         {
-          topics: z.array(z.string()),
+          topics: z.array(z.string()).min(1).max(maxBatchTopics),
           qos: z.number().min(0).max(2).optional()
         },
         async ({ topics, qos = 1 }) => {
@@ -354,11 +403,17 @@ export default function create({ env = {}, argv = [] }) {
             const client = await connectedClient();
             if (!client) return notConnected();
 
+            // Slots are handed out before the concurrent subscribes start, so the total stays within maxTopics.
+            let slots = maxTopics - config.topics.length;
             const results = await Promise.all(
-              topics.map(async (topic) => {
+              [...new Set(topics)].map(async (topic) => {
                 if (config.topics.includes(topic)) {
                   return { topic, success: false, message: "已訂閱" };
                 }
+                if (slots <= 0) {
+                  return { topic, success: false, message: `已達訂閱上限 ${maxTopics}（MQTT_MAX_TOPICS）` };
+                }
+                slots--;
                 try {
                   await subscribe(client, topic, qos);
                   config.topics.push(topic);
@@ -370,7 +425,7 @@ export default function create({ env = {}, argv = [] }) {
             );
             const successCount = results.filter((r) => r.success).length;
 
-            return jsonResult({ total: topics.length, success: successCount, failed: topics.length - successCount, results });
+            return jsonResult({ total: results.length, success: successCount, failed: results.length - successCount, results });
           } catch (err) {
             return fail("批次訂閱失敗", err);
           }

@@ -2,7 +2,18 @@ import net from "net";
 import { Kafka, logLevel } from "kafkajs";
 import { z } from "zod";
 import { createSshForwardTunnel, getSshConfigFromEnv, useSshTunnel } from "../lib/ssh-tunnel.js";
-import { RingBuffer, closeTunnel, jsonResult, lazy, parseBooleanFlag, truncateField } from "../lib/common.js";
+import {
+  RingBuffer,
+  closeTunnel,
+  fitNewest,
+  jsonResult,
+  lazy,
+  parseBooleanFlag,
+  positiveInt,
+  truncateField,
+  withTimeout,
+  writeTimeoutMessage
+} from "../lib/common.js";
 
 const maxMessages = 10000;
 // kafka_get_messages caps: messages per call, and characters per message value. Values are
@@ -10,6 +21,25 @@ const maxMessages = 10000;
 // hold gigabytes that no tool call can ever return.
 const MAX_GET_LIMIT = 500;
 const MAX_VALUE_CHARS = 4000;
+// Keys and header values are cut too, and at most MAX_HEADERS headers are kept per message.
+const MAX_KEY_CHARS = 1000;
+const MAX_HEADER_CHARS = 1000;
+const MAX_HEADERS = 50;
+const DEFAULT_MAX_RESPONSE_CHARS = 100000;
+const DEFAULT_MAX_PUBLISH_CHARS = 1000000;
+const DEFAULT_SEND_TIMEOUT_MS = 30000;
+const DEFAULT_MAX_TOPICS = 100;
+
+// Message headers as strings, at most MAX_HEADERS of them, each value cut to MAX_HEADER_CHARS.
+export function boundedHeaders(headers) {
+  const entries = Object.entries(headers ?? {});
+  const out = {};
+  for (const [k, v] of entries.slice(0, MAX_HEADERS)) {
+    const text = v?.toString() ?? "";
+    out[k] = text.length > MAX_HEADER_CHARS ? text.slice(0, MAX_HEADER_CHARS) : text;
+  }
+  return { headers: out, truncated: entries.length > MAX_HEADERS || entries.some(([, v]) => (v?.length ?? 0) > MAX_HEADER_CHARS) };
+}
 
 function normalizeBroker(broker) {
   const trimmed = broker.trim();
@@ -191,6 +221,10 @@ async function resolveBrokers(env, brokers, onTunnelClose) {
 // are shared by every session connected to this instance.
 export default function create({ env, argv = [] }) {
   const config = applyEnvConfig(parseArgs(argv), env);
+  const maxResponseChars = positiveInt(env.KAFKA_MAX_RESPONSE_CHARS, DEFAULT_MAX_RESPONSE_CHARS);
+  const maxPublishChars = positiveInt(env.KAFKA_MAX_PUBLISH_CHARS, DEFAULT_MAX_PUBLISH_CHARS);
+  const sendTimeoutMs = positiveInt(env.KAFKA_SEND_TIMEOUT_MS, DEFAULT_SEND_TIMEOUT_MS);
+  const maxTopics = positiveInt(env.KAFKA_MAX_TOPICS, DEFAULT_MAX_TOPICS);
 
   const state = {
     producerConnected: false,
@@ -297,18 +331,18 @@ export default function create({ env, argv = [] }) {
 
     await ctx.consumer.run({
       eachMessage: async ({ topic, partition, message }) => {
-        const record = {
+        const { headers, truncated: headersTruncated } = boundedHeaders(message.headers);
+        let record = {
           topic,
           partition,
           offset: message.offset,
           timestamp: new Date(Number(message.timestamp)).toISOString(),
           key: message.key?.toString() ?? null,
           value: message.value?.toString() ?? "",
-          headers: message.headers
-            ? Object.fromEntries(Object.entries(message.headers).map(([k, v]) => [k, v?.toString() ?? ""]))
-            : {}
+          headers
         };
-
+        if (headersTruncated) record.headersTruncated = true;
+        record = truncateField(record, "key", MAX_KEY_CHARS);
         messageStore.push(truncateField(record, "value", MAX_VALUE_CHARS));
       }
     });
@@ -353,19 +387,27 @@ export default function create({ env, argv = [] }) {
 
       server.tool(
         "kafka_publish",
-        "Send one message (string value, optional key / headers / partition) to a Kafka topic.",
+        `Send one message (string value up to ${maxPublishChars} chars, optional key / headers / partition) to a Kafka topic. ` +
+          `A send not acknowledged within ${sendTimeoutMs} ms returns an error whose outcome is unknown.`,
         {
           topic: z.string(),
-          message: z.string(),
-          key: z.string().optional(),
-          headers: z.record(z.string(), z.string()).optional(),
+          message: z.string().max(maxPublishChars),
+          key: z.string().max(MAX_KEY_CHARS).optional(),
+          headers: z
+            .record(z.string(), z.string().max(MAX_HEADER_CHARS))
+            .refine((h) => Object.keys(h).length <= MAX_HEADERS, `at most ${MAX_HEADERS} headers`)
+            .optional(),
           partition: z.number().optional()
         },
         async ({ topic, message, key, headers = {}, partition }) => {
           try {
             const ctx = await getCtx();
             await ensureConnections(ctx);
-            await ctx.producer.send({ topic, messages: [{ value: message, key, headers, partition }] });
+            await withTimeout(
+              ctx.producer.send({ topic, timeout: sendTimeoutMs, messages: [{ value: message, key, headers, partition }] }),
+              sendTimeoutMs,
+              writeTimeoutMessage("Kafka 發布", sendTimeoutMs)
+            );
 
             return {
               content: [
@@ -373,14 +415,14 @@ export default function create({ env, argv = [] }) {
               ]
             };
           } catch (err) {
-            return { content: [{ type: "text", text: `發布失敗: ${err.message}` }], isError: true };
+            return { content: [{ type: "text", text: err.timedOut ? err.message : `發布失敗: ${err.message}` }], isError: true };
           }
         }
       );
 
       server.tool(
         "kafka_subscribe",
-        "Add a topic to the consumer subscription; received messages are buffered in memory for kafka_get_messages.",
+        `Add a topic to the consumer subscription (at most ${maxTopics} topics); received messages are buffered in memory for kafka_get_messages.`,
         {
           topic: z.string(),
           fromBeginning: z.boolean().optional()
@@ -392,6 +434,12 @@ export default function create({ env, argv = [] }) {
 
             if (config.topics.includes(topic)) {
               return { content: [{ type: "text", text: `已經訂閱 topic=${topic}` }] };
+            }
+            if (config.topics.length >= maxTopics) {
+              return {
+                content: [{ type: "text", text: `訂閱失敗: 已訂閱 ${config.topics.length} 個 topic，達上限 ${maxTopics}（KAFKA_MAX_TOPICS）` }],
+                isError: true
+              };
             }
 
             // kafkajs only accepts subscribe() while the consumer is stopped; subscriptions accumulate.
@@ -426,7 +474,8 @@ export default function create({ env, argv = [] }) {
 
       server.tool(
         "kafka_get_messages",
-        `Return the newest buffered messages (oldest first), optionally filtered by topic / partition. Values longer than ${MAX_VALUE_CHARS} chars are cut and flagged valueTruncated: true.`,
+        `Return the newest buffered messages (oldest first), optionally filtered by topic / partition. Values longer than ${MAX_VALUE_CHARS} chars are cut and flagged valueTruncated: true. ` +
+          `When the messages pass ${maxResponseChars} chars of JSON, returns { messages, truncated: true, returnedCount } with the newest that fit.`,
         {
           limit: z.number().int().min(1).max(MAX_GET_LIMIT).optional().describe(`Messages to return (default 10, max ${MAX_GET_LIMIT})`),
           topic: z.string().optional(),
@@ -439,7 +488,14 @@ export default function create({ env, argv = [] }) {
             filtered &&
               ((m) => (topic === undefined || m.topic === topic) && (partition === undefined || m.partition === partition))
           );
-          return jsonResult(messages);
+          const fitted = fitNewest(messages, maxResponseChars);
+          if (!fitted.truncated) return jsonResult(messages);
+          return jsonResult({
+            messages: fitted.entries,
+            truncated: true,
+            returnedCount: fitted.entries.length,
+            hint: "Messages exceeded the size limit: use a smaller limit or filter by topic / partition."
+          });
         }
       );
 

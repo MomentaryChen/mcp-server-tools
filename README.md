@@ -57,6 +57,25 @@ Tools disabled with `MYSQL_*_OPERATION`, `MONGO_*_OPERATION` or `TDENGINE_*_OPER
 
 Tool results are compact JSON. `query_mysql` returns `{ columns, rows, rowCount, truncated }` (rows as arrays, at most `maxRows`, default `MYSQL_MAX_ROWS` = 500). `query_mongo` accepts `projection`, `sort` and `limit` (default 50, max 500); when the documents' JSON would pass `MONGO_MAX_RESPONSE_CHARS` (default 100000) it stops reading and returns `{ documents, truncated: true, returnedCount, hint }`. `query_mysql` stops reading after `maxRows`, so `rowCount` is the number of rows returned. Queries are time-limited: `query_mysql` is cancelled (`KILL QUERY`) after `MYSQL_QUERY_TIMEOUT_MS` (default 60000), and Mongo find / listCollections use `maxTimeMS` = `MONGO_TIMEOUT_MS` (default 60000). `query_tdengine` returns the same shape (default `TDENGINE_MAX_ROWS` = 500; `rowCount` is the full result count). `kafka_get_messages` / `mqtt_get_messages` take `limit` up to 500 and cut values over 4000 chars when they are buffered, so large messages don't pile up in memory (`valueTruncated` / `messageTruncated`, original length in `valueLength` / `messageLength`); HTTP response bodies are cut at `HTTP_MAX_RESPONSE_CHARS` (default 100000, `dataTruncated`); `readFile` reads at most `maxBytes` (default 200000, capped at `FILES_MAX_BYTES` = 2000000). Set `FILES_ROOTS` (directories separated by `;` on Windows, `:` elsewhere) to restrict `readFile` to those directories; without it any local file can be read.
 
+### Limits
+
+Every tool has a time limit and a size limit. All of them can be changed in the env file (see `.env.example`).
+
+| Module | Time | Size / count |
+|---|---|---|
+| All tools | `TOOL_TIMEOUT_MS` (300000) backstop: the call returns an error, the operation is not cancelled | `TOOL_MAX_RESPONSE_CHARS` (3000000) |
+| MySQL | every statement, reads and writes, `KILL QUERY` after `MYSQL_QUERY_TIMEOUT_MS` (60000) | `maxRows` ≤ `MYSQL_MAX_ROWS_LIMIT` (5000); rows cut at `MYSQL_MAX_RESPONSE_CHARS` (100000, `truncatedBySize`); batch insert, `delete_mysql.limit` and rows an `update_mysql` may match ≤ `MYSQL_MAX_WRITE_ROWS` (1000) |
+| MongoDB | reads `maxTimeMS` = `MONGO_TIMEOUT_MS` (60000) | `limit` ≤ 500; `MONGO_MAX_RESPONSE_CHARS` (100000); batch insert and documents an update / delete may match ≤ `MONGO_MAX_WRITE_DOCS` (1000), checked before the write runs |
+| TDengine | whole request `TDENGINE_TIMEOUT_MS` (120000) | `maxRows` ≤ `TDENGINE_MAX_ROWS_LIMIT` (5000); rows cut at `TDENGINE_MAX_RESPONSE_CHARS` (100000); reply over `TDENGINE_MAX_RESPONSE_BYTES` (20000000) is refused; update / delete matching more than `TDENGINE_MAX_WRITE_ROWS` (1000) rows is refused |
+| Redis | `REDIS_CALL_TIMEOUT_MS` (30000) per call, `REDIS_TIMEOUT_MS` (15000) per command | see the Redis section |
+| Kafka | publish ack `KAFKA_SEND_TIMEOUT_MS` (30000) | publish ≤ `KAFKA_MAX_PUBLISH_CHARS` (1000000); `kafka_get_messages` ≤ `KAFKA_MAX_RESPONSE_CHARS` (100000); ≤ `KAFKA_MAX_TOPICS` (100) topics; key / headers cut when buffered |
+| MQTT | connect / publish / subscribe ack `MQTT_TIMEOUT_MS` (30000) | publish ≤ `MQTT_MAX_PUBLISH_CHARS` (1000000); `mqtt_get_messages` ≤ `MQTT_MAX_RESPONSE_CHARS` (100000); ≤ `MQTT_MAX_TOPICS` (200) subscriptions, ≤ `MQTT_MAX_BATCH_TOPICS` (100) per batch |
+| HTTP | whole request `HTTP_TIMEOUT_MS` (30000) | body download / upload ≤ `HTTP_MAX_CONTENT_BYTES` (10000000); returned body cut at `HTTP_MAX_RESPONSE_CHARS` |
+| Outlook | `OUTLOOK_TIMEOUT_MS` (120000) | `limit` ≤ 200; `maxBodyChars` ≤ `OUTLOOK_MAX_BODY_CHARS_LIMIT` (100000); `OUTLOOK_MAX_RESPONSE_CHARS` (150000) |
+| Files | backstop only | `FILES_MAX_BYTES` (2000000) |
+
+A write that runs out of time (MySQL, TDengine, Redis, Kafka / MQTT publish, HTTP POST / PUT / DELETE) is reported as **outcome unknown**, not as failed: it may already have been applied, so check before retrying. Mongo writes are bounded by count, not cut by time, so a multi-document update / delete is never left half applied.
+
 ## Tool Matrix
 
 ### `servers/hello.js`
@@ -89,7 +108,9 @@ All Mongo tools accept Extended JSON in `query`/`filter`/`document(s)`/`update`,
 - `redis_info` — `INFO` (optionally one section) plus `DBSIZE`
 - `redis_command` — one command, e.g. `{ command: "HGET", args: ["k", "f"] }`. Each command is classified by the server's `COMMAND INFO`: read commands need `REDIS_QUERY_OPERATION`, write commands `REDIS_WRITE_OPERATION`. Admin / dangerous / blocking / pub-sub / scripting / transaction commands, `KEYS`, `SELECT`, `CONFIG` and `FLUSH*` are always refused
 
-Settings: `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_DB`, `REDIS_TIMEOUT_MS`, `REDIS_MAX_RESPONSE_CHARS`, and `REDIS_SSH_JUMPS` (falls back to `SSH_JUMPS`). See `.env.example`.
+Limits: each call, connecting included, is limited to `REDIS_CALL_TIMEOUT_MS` (default 30000), each command to `REDIS_TIMEOUT_MS`; `redis_scan` and `redis_get` stop between SCAN rounds a little before that and return what they have (`timedOut` / `stoppedEarly`). `limit` is capped at `REDIS_MAX_ENTRIES` (default 1000). `redis_command` takes at most `REDIS_MAX_COMMAND_ARGS` args (default 1000, `REDIS_MAX_COMMAND_ARG_CHARS` 1000000 chars in all), which caps batch commands such as `MGET` / `MSET` / `DEL`; reads that return a whole collection (`HGETALL`, `SMEMBERS`, `LRANGE`, `ZRANGE`, `SUNION`...) or a string longer than `REDIS_MAX_RESPONSE_CHARS` are refused before they run, and `BYSCORE` / `BYLEX` ranges need `LIMIT`, `XRANGE` needs `COUNT`.
+
+Settings: `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_DB`, `REDIS_TIMEOUT_MS`, `REDIS_CALL_TIMEOUT_MS`, `REDIS_MAX_RESPONSE_CHARS`, `REDIS_MAX_ENTRIES`, `REDIS_MAX_COMMAND_ARGS`, `REDIS_MAX_COMMAND_ARG_CHARS`, and `REDIS_SSH_JUMPS` (falls back to `SSH_JUMPS`). See `.env.example`.
 
 ### `servers/files.js` (`file-tools`)
 - `readFile`
